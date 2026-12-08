@@ -969,12 +969,45 @@ function showView(id) {
 }
 
 // ===== AUTH =====
+// Las contrasenas nunca se guardan en texto plano: PBKDF2-SHA256 con sal aleatoria por usuario.
+var PBKDF2_ITER = 150000;
+function bufToHex(buf) { return Array.prototype.map.call(new Uint8Array(buf), function(b) { return ('0' + b.toString(16)).slice(-2); }).join(''); }
+function hexToBuf(hex) { var a = new Uint8Array(hex.length / 2); for (var i = 0; i < a.length; i++) a[i] = parseInt(hex.substr(i * 2, 2), 16); return a; }
+function cryptoDisponible() { return !!(window.crypto && window.crypto.subtle); }
+function hashPassword(pass, saltHex) {
+  var salt = saltHex ? hexToBuf(saltHex) : crypto.getRandomValues(new Uint8Array(16));
+  return crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveBits'])
+    .then(function(key) { return crypto.subtle.deriveBits({name: 'PBKDF2', salt: salt, iterations: PBKDF2_ITER, hash: 'SHA-256'}, key, 256); })
+    .then(function(bits) { return {salt: bufToHex(salt), hash: bufToHex(bits), iter: PBKDF2_ITER}; });
+}
+function safeEqual(a, b) { if (a.length !== b.length) return false; var r = 0; for (var i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i); return r === 0; }
+function verifyPassword(record, pass) {
+  if (record.passHash) return hashPassword(pass, record.passSalt).then(function(h) { return safeEqual(h.hash, record.passHash); });
+  return Promise.resolve(typeof record.password === 'string' && record.password === pass); // cuentas antiguas: se migran al entrar
+}
+
 function handleLogin() {
   var user = document.getElementById('loginUser').value.trim();
   var pass = document.getElementById('loginPass').value;
   if (!user || !pass) { showError('loginError', 'Completa todos los campos'); return; }
+  if (!cryptoDisponible()) { showError('loginError', 'Abre la app desde https o desde la app instalada'); return; }
   var users = getUsers();
-  if (!users[user] || users[user].password !== pass) { showError('loginError', 'Usuario o contrasena incorrectos'); return; }
+  if (!users[user]) { showError('loginError', 'Usuario o contrasena incorrectos'); return; }
+  verifyPassword(users[user], pass).then(function(ok) {
+    if (!ok) { showError('loginError', 'Usuario o contrasena incorrectos'); return; }
+    if (!users[user].passHash) {
+      return hashPassword(pass).then(function(h) {
+        users[user].passHash = h.hash; users[user].passSalt = h.salt; users[user].passIter = h.iter;
+        delete users[user].password;
+        saveUsers(users);
+        completeLogin(user);
+      });
+    }
+    completeLogin(user);
+  });
+}
+
+function completeLogin(user) {
   hideError('loginError');
   currentUser = user;
   localStorage.setItem('udes_session', user);
@@ -993,15 +1026,18 @@ function handleRegister() {
   if (!/[A-Z]/.test(pass)) { showError('regError', 'La contrasena debe tener al menos una MAYUSCULA'); return; }
   if (pass !== passConfirm) { showError('regError', 'Las contrasenas no coinciden'); return; }
   if (users[user]) { showError('regError', 'Este usuario ya existe'); return; }
+  if (!cryptoDisponible()) { showError('regError', 'Abre la app desde https o desde la app instalada'); return; }
 
   hideError('regError');
-  users[user] = {password: pass, allergies:[], procedures:[], medications:[], contacts:[]};
-  saveUsers(users);
-  showToast('Cuenta creada! Inicia sesion');
-  document.getElementById('regUser').value = '';
-  document.getElementById('regPass').value = '';
-  document.getElementById('regPassConfirm').value = '';
-  showView('loginView');
+  hashPassword(pass).then(function(h) {
+    users[user] = {passHash: h.hash, passSalt: h.salt, passIter: h.iter, allergies:[], procedures:[], medications:[], contacts:[]};
+    saveUsers(users);
+    showToast('Cuenta creada! Inicia sesion');
+    document.getElementById('regUser').value = '';
+    document.getElementById('regPass').value = '';
+    document.getElementById('regPassConfirm').value = '';
+    showView('loginView');
+  });
 }
 
 function logout() {
